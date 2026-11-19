@@ -6,8 +6,9 @@ from warnings import catch_warnings, filterwarnings
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, r2_score, root_mean_squared_error
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -16,9 +17,9 @@ SEED = 42
 BANDS = [f"p{pos}_b{band}" for pos in range(1, 10) for band in range(1, 5)]
 LAND_CLASSES = {1: "красная почва", 2: "хлопок", 3: "серая почва", 4: "влажная серая почва",
                 5: "почва со стернёй", 7: "очень влажная серая почва"}
-POST_NUMERIC = ["Page total likes", "Post Month", "Post Weekday", "Post Hour"]
-POST_CATEGORY = ["Type", "Category", "Paid"]
-REACH = "Lifetime Post Total Reach"
+APARTMENT_NUMERIC = ["square_feet", "bedrooms", "bathrooms", "latitude", "longitude"]
+APARTMENT_CATEGORY = ["state"]
+RENT = "price"
 VARIANTS = ["sklearn · базовый", "sklearn · выбранный по CV", "свой · базовый", "свой · с настройками CV"]
 
 
@@ -40,6 +41,15 @@ class Spec:
     params: dict | None = None
 
 
+def apartment_groups(frame):
+    location = frame[["latitude", "longitude"]]
+    rounded = location.round(3).astype("string")
+    coordinates = rounded["latitude"] + ":" + rounded["longitude"]
+    city = frame["cityname"].fillna("").str.strip().str.casefold()
+    state = frame["state"].fillna("").str.strip().str.upper()
+    return coordinates.where(location.notna().all(axis=1), "missing:" + state + ":" + city)
+
+
 def load_datasets():
     train, test = (
         pd.read_csv(ROOT / "data" / name, sep=r"\s+", names=[*BANDS, "class"])
@@ -50,50 +60,50 @@ def load_datasets():
     folds = list(StratifiedKFold(4, shuffle=True, random_state=SEED).split(X_train, y_train))
     landsat = Split(X_train, X_test, y_train, y_test, folds)
 
-    frame = pd.read_csv(ROOT / "data" / "dataset_Facebook.csv", sep=";")
-    frame = frame.sort_values("Post Month", kind="stable")
-    month = frame["Post Month"]
-    X = frame[POST_NUMERIC + POST_CATEGORY].copy()
-    # Для категорий NA означает неизвестный уровень, включая один пропуск Paid.
-    for col in POST_CATEGORY:
-        X[col] = X[col].astype("string").fillna("unknown")
-    train, test = month <= 9, month >= 10
-    train_months = month[train].to_numpy()
-    folds = [(np.flatnonzero(train_months <= end), np.flatnonzero(
-        (train_months > end) & (train_months <= end + 2)
-    )) for end in (3, 5, 7)]
-    facebook = Split(X.loc[train], X.loc[test], frame.loc[train, REACH], frame.loc[test, REACH], folds)
-    return {"classification": landsat, "regression": facebook}
+    frame = pd.read_csv(ROOT / "data" / "apartments_10k.csv")
+    groups = apartment_groups(frame)
+    X = frame[[*APARTMENT_NUMERIC, *APARTMENT_CATEGORY, "amenities_count"]]
+    X = X.assign(state=X["state"].fillna("unknown"))
+    y = frame[RENT]
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
+    train, test = next(splitter.split(X, y, groups))
+    folds = list(GroupKFold(n_splits=3).split(X.iloc[train], y.iloc[train], groups.iloc[train]))
+    apartments = Split(X.iloc[train], X.iloc[test], y.iloc[train], y.iloc[test], folds)
+    return {"classification": landsat, "regression": apartments}
 
 
 def make_features(task, X, mode):
+    if task == "regression":
+        featured = X.drop(columns="amenities_count")
+        if mode == "engineered":
+            featured = featured.assign(
+                square_feet_per_bedroom=X["square_feet"] / X["bedrooms"].clip(lower=1),
+                amenities_count=X["amenities_count"],
+            )
+        if mode == "log_area":
+            featured = featured.assign(square_feet=np.log1p(X["square_feet"]))
+        return featured
     if mode == "original":
         return X
     if mode == "unit":
         return X / 255.0
-    if task == "classification":
-        pixels = X.to_numpy().reshape(len(X), 9, 4)
-        center = X.loc[:, [f"p5_b{i}" for i in range(1, 5)]]
-        # Центр описывает целевой пиксель, среднее и СКО сохраняют локальный контекст.
-        values = np.column_stack((center, pixels.mean(axis=1), pixels.std(axis=1)))
-        names = [f"{stat}_b{i}" for stat in ("center", "mean", "std") for i in range(1, 5)]
-        return pd.DataFrame(values, columns=names, index=X.index)
-    featured = X.drop(columns=["Post Weekday", "Post Hour"]).copy()
-    for name, period in [("Post Weekday", 7), ("Post Hour", 24)]:
-        phase = 2 * np.pi * X[name] / period
-        featured[f"{name}_sin"] = np.sin(phase)
-        featured[f"{name}_cos"] = np.cos(phase)
-    return featured
+    pixels = X.to_numpy().reshape(len(X), 9, 4)
+    center = X.loc[:, [f"p5_b{i}" for i in range(1, 5)]]
+    # Центр описывает целевой пиксель, среднее и СКО сохраняют локальный контекст.
+    values = np.column_stack((center, pixels.mean(axis=1), pixels.std(axis=1)))
+    names = [f"{stat}_b{i}" for stat in ("center", "mean", "std") for i in range(1, 5)]
+    return pd.DataFrame(values, columns=names, index=X.index)
 
 
 def transformer(task, X, spec):
     numeric = StandardScaler() if spec.scale else "passthrough"
     if task == "classification":
         return Pipeline([("scale", numeric)])
-    num_cols = [col for col in X if col not in POST_CATEGORY]
+    num_cols = [col for col in X if col not in APARTMENT_CATEGORY]
+    numeric = Pipeline([("impute", SimpleImputer(strategy="median")), ("scale", numeric)])
     return ColumnTransformer([
         ("numeric", numeric, num_cols),
-        ("category", OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False), POST_CATEGORY),
+        ("category", OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False), APARTMENT_CATEGORY),
     ])
 
 
