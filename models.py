@@ -136,7 +136,8 @@ class Tree:
         else:
             parent = 0.0
             y = y - y.mean()
-        best_gain, best = 1e-12, None
+        # Разрешаем нулевой прирост: выигрыш может появиться в дочерних узлах.
+        best_gain, best = -np.inf, None
         min_leaf = self.min_samples_leaf
         for tested, feature in enumerate(candidates, 1):
             order = np.argsort(X[:, feature], kind="stable")
